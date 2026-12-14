@@ -1,10 +1,10 @@
 import json
 import os
-import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from denoiser.levels import canonical_level, level_from_text
 from denoiser.logging import get_logger
 from denoiser.storage.errors import StoreUnavailable
 
@@ -104,36 +104,6 @@ LEVEL_KEYS: tuple[str, ...] = (
 
 DEFAULT_LEVEL = "INFO"
 
-# Aliases map onto the vocabulary the rest of the platform already uses —
-# DEBUG, INFO, WARN, ERROR, FATAL — not a "more standard" WARNING/CRITICAL set.
-# The Explore severity histogram hardcodes LEVEL_ORDER/LEVEL_COLOR on exactly
-# these five names, so a value outside them renders colorless and drops out of
-# the stack. Match the surrounding code rather than fight it.
-_LEVEL_ALIASES: dict[str, str] = {
-    "TRACE": "DEBUG", "DEBUG": "DEBUG", "DBG": "DEBUG",
-    "INFO": "INFO", "INFORMATION": "INFO", "INFORMATIONAL": "INFO", "NOTICE": "INFO",
-    "WARN": "WARN", "WARNING": "WARN",
-    "ERR": "ERROR", "ERROR": "ERROR",
-    "CRIT": "FATAL", "CRITICAL": "FATAL", "FATAL": "FATAL",
-    "ALERT": "FATAL", "EMERGENCY": "FATAL", "EMERG": "FATAL", "PANIC": "FATAL",
-    # Syslog numeric severities (RFC 5424): 0 emerg … 7 debug.
-    "0": "FATAL", "1": "FATAL", "2": "FATAL", "3": "ERROR",
-    "4": "WARN", "5": "INFO", "6": "INFO", "7": "DEBUG",
-}
-
-
-# Severity written into the log line itself, which is how every plain-text
-# logger does it: "[ERROR]", "ERROR:", or a bare uppercase token. Bracketed and
-# colon-suffixed forms are matched case-insensitively (docker's "[info]"), while
-# a bare token must be uppercase — otherwise prose like "no errors found" would
-# be filed as an ERROR.
-_MESSAGE_LEVEL_PATTERN = re.compile(
-    r"\[\s*(DEBUG|TRACE|INFO|NOTICE|WARN|WARNING|ERR|ERROR|CRIT|CRITICAL|FATAL|ALERT|EMERG|EMERGENCY|PANIC)\s*\]"
-    r"|\b(DEBUG|TRACE|INFO|NOTICE|WARN|WARNING|ERR|ERROR|CRIT|CRITICAL|FATAL|ALERT|EMERG|EMERGENCY|PANIC)\s*:"
-    r"|\b(DEBUG|TRACE|INFO|NOTICE|WARN|WARNING|ERR|ERROR|CRIT|CRITICAL|FATAL|ALERT|EMERG|EMERGENCY|PANIC)\b",
-    re.IGNORECASE,
-)
-
 
 def _level_from_message(log: dict[str, Any]) -> str | None:
     """Severity parsed out of the log line, when no field carries one.
@@ -143,19 +113,7 @@ def _level_from_message(log: dict[str, Any]) -> str | None:
     every line said ERROR.
     """
     message = log.get("message") or log.get("raw_text")
-    if not isinstance(message, str) or not message:
-        return None
-
-    for match in _MESSAGE_LEVEL_PATTERN.finditer(message[:500]):
-        bracketed, colon_suffixed, bare = match.group(1), match.group(2), match.group(3)
-        token = bracketed or colon_suffixed
-        if token is None:
-            # A bare token is only trusted when the logger wrote it uppercase.
-            if bare is None or bare != bare.upper():
-                continue
-            token = bare
-        return _LEVEL_ALIASES.get(token.upper(), token.upper())
-    return None
+    return level_from_text(message) if isinstance(message, str) else None
 
 
 def resolve_level(log: dict[str, Any]) -> str:
@@ -167,7 +125,7 @@ def resolve_level(log: dict[str, Any]) -> str:
         raw = str(value).strip()
         if not raw:
             continue
-        return _LEVEL_ALIASES.get(raw.upper(), raw.upper())
+        return canonical_level(raw)
     return _level_from_message(log) or DEFAULT_LEVEL
 
 

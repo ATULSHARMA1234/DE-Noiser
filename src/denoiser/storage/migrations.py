@@ -85,6 +85,9 @@ def _alembic_config():
 
     cfg = Config(str(ini_path))
     cfg.set_main_option("script_location", str(ini_path.parent / "alembic"))
+    # The app owns logging. alembic.ini's fileConfig would disable every
+    # existing logger and print migration INFO into CLI output.
+    cfg.attributes["configure_logger"] = False
     return cfg
 
 

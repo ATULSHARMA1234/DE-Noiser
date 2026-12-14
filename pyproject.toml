@@ -91,7 +91,7 @@ dev = [
 ]
 
 [project.scripts]
-semantic-log = "denoiser.cli.main:app"
+semantic-log = "denoiser.cli.main:main"
 
 # On Linux (the deployment target), pull torch from PyTorch's CPU-only index so
 # the image doesn't drag in ~3GB of unused CUDA/NVIDIA/Triton wheels. macOS keeps

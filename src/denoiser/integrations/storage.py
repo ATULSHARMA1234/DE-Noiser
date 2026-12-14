@@ -56,6 +56,14 @@ class S3Storage:
             logger.error("S3 bucket not configured. Set SLD_S3_BUCKET.")
             return False
 
+        # Pulling replaces the directory. Never delete one that is not a baseline.
+        if local_path.exists() and (
+            not local_path.is_dir()
+            or (any(local_path.iterdir()) and not (local_path / "metadata.json").exists())
+        ):
+            logger.error(f"{local_path} exists and is not a baseline; refusing to overwrite it.")
+            return False
+
         with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
             tmp_path = tmp.name
 

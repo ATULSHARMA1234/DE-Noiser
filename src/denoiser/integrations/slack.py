@@ -80,9 +80,16 @@ class SlackNotifier:
         self,
         total_logs: int,
         intelligence: dict[str, Any] | None = None,
-        anomalies_found: bool = False
+        anomalies_found: bool = False,
+        top_patterns: list[tuple[str, int, str]] | None = None,
+        pattern_count: int | None = None,
     ) -> dict[str, Any]:
-        """Convert analysis results into Slack Block Kit format."""
+        """Convert analysis results into Slack Block Kit format.
+
+        ``top_patterns`` is ``(status, count, text)`` per pattern, status empty
+        when no baseline was used. Without it, and without an LLM summary, the
+        message carried nothing but a line count.
+        """
 
         blocks = [
             {
@@ -101,6 +108,22 @@ class SlackNotifier:
                 ]
             }
         ]
+        if pattern_count is not None:
+            blocks[1]["fields"].append({"type": "mrkdwn", "text": f"*Patterns:* {pattern_count}"})
+
+        if top_patterns:
+            lines = []
+            for status, count, text in top_patterns:
+                text = " ".join(text.split()).replace("`", "'")
+                if len(text) > 150:
+                    text = text[:149] + "…"
+                prefix = f"*{status}* " if status else ""
+                lines.append(f"• {prefix}{count}x `{text}`")
+            blocks.append({"type": "divider"})
+            blocks.append({
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": "*Top patterns*\n" + "\n".join(lines)[:2900]},
+            })
 
         if intelligence:
             summary = intelligence.get("incident_summary", "N/A")

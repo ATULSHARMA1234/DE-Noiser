@@ -86,6 +86,11 @@ class IncidentIntelligence:
                         # server (Ollama, vLLM) ignores it. This is not a secret.
                         api_key=settings.llm_api_key or "unused-local-endpoint",
                         base_url=settings.llm_base_url,
+                        # The SDK default is a 10-minute timeout with its own
+                        # retries on top of the three below; a hung endpoint
+                        # held a terminal run for half an hour.
+                        timeout=60.0,
+                        max_retries=0,
                     )
                 except Exception as e:
                     logger.error(f"Failed to initialize OpenAI client: {e}")
@@ -112,7 +117,12 @@ class IncidentIntelligence:
                 "is_acknowledged": getattr(c, 'is_acknowledged', False),
             }
             if anomalies:
-                res = anomalies.get(c.representative_template)
+                # The cluster's worst template, as the report shows it; the
+                # representative alone can be "known" in a cluster holding a
+                # brand-new line.
+                from denoiser.reporting.formatters import cluster_anomaly
+
+                res = cluster_anomaly(c, anomalies)
                 if res:
                     entry["anomaly_label"] = res.label.value
             context.append(entry)

@@ -15,7 +15,6 @@ import os
 import time
 import uuid
 from collections.abc import Callable
-from contextvars import ContextVar
 from typing import Any
 
 import redis.asyncio as redis_asyncio
@@ -24,10 +23,12 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from denoiser.context import request_id_ctx
+
 # ── Task 1: Correlation ID Context ──────────────────────────────────────────
 
-# Thread-safe context variable for the current request ID
-request_id_ctx: ContextVar[str] = ContextVar("request_id", default="no-request")
+# The current request ID lives in `denoiser.context` (re-exported here) so the
+# logger can read it without importing FastAPI.
 
 logger = logging.getLogger("denoiser.api")
 

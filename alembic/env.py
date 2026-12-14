@@ -16,7 +16,9 @@ db_url = os.getenv("DATABASE_URL")
 if db_url:
     config.set_main_option("sqlalchemy.url", db_url)
 
-if config.config_file_name is not None:
+# Programmatic callers (init_db) own logging and switch this off; the alembic
+# command line keeps the ini's logging.
+if config.config_file_name is not None and config.attributes.get("configure_logger", True):
     fileConfig(config.config_file_name)
 
 # Import our models so Alembic can detect them

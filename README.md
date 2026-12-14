@@ -72,6 +72,77 @@ npm run dev
 
 The Command Center will be available at [http://localhost:3000/app](http://localhost:3000/app).
 
+## Command-line tool: `semantic-log`
+
+The CLI needs no services. It reads logs, collapses them into patterns, and
+flags what a known-good baseline has not seen.
+
+```bash
+uv sync                      # installs the semantic-log command
+make demo                    # build a baseline, then analyze an incident against it
+```
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `analyze SOURCE` | Group lines into patterns, most frequent first (most anomalous first with `-b`). |
+| `agent PATH` | Watch a file; analyze each batch of newly appended lines. Ctrl-C stops it (exit 0). |
+| `build-baseline SOURCE -o DIR` | Create a baseline from known-good logs. Refuses to overwrite a directory that is not a baseline. |
+| `update-baseline BASELINE SOURCE` | Merge more known-good logs into a baseline. |
+| `inspect-baseline BASELINE` | Print a baseline's metadata and every stored pattern. |
+| `explain -b BASELINE -c ID` | Show one stored pattern. |
+| `label -b BASELINE ID NAME` | Name a pattern; the name shows in reports that match it. |
+| `acknowledge -b BASELINE ID [--undo]` | Mark a pattern known-safe: lines near it report as known. |
+| `push-baseline` / `pull-baseline` | Copy a baseline to or from S3 (`SLD_S3_BUCKET`, your AWS credentials). |
+
+`SOURCE` is a file, a directory, `-` for stdin, `k8s://<namespace>/<pod>`,
+`aws://<group>` or `aws://<group>/<stream>`.
+
+### `analyze` options
+
+- `-b, --baseline` compares against a baseline. Each pattern becomes `known`,
+  `rare_known`, `new_pattern` or `high_risk_anomaly`.
+- `-n, --top` sets how many patterns to show; `-f table|json|markdown` sets the format.
+- `-m general|security|performance` picks a sensitivity preset.
+- `--fail-on-anomaly low|medium|high` exits 10 when a pattern reaches that level.
+  It needs `-b`.
+  - `low`: any `rare_known` or worse.
+  - `medium`: any `new_pattern` or worse.
+  - `high`: any `high_risk_anomaly`.
+- `--redact/--no-redact` masks secrets and PII before anything is embedded,
+  shown or sent. Redaction is on by default.
+- `--intelligence` asks an LLM for an incident summary. It needs
+  `SLD_LLM_API_KEY` or `SLD_LLM_BASE_URL`.
+- `--slack-webhook URL` posts the summary to Slack.
+- `--local-only` refuses a remote LLM and Slack.
+- `--save-run` also records the run in the platform's run history
+  (`DATABASE_URL`). Without it, the CLI writes nothing outside the baseline.
+
+**Error escalation.** Distance measures what a line is about, not whether it
+failed. A line at ERROR or FATAL is at least `new_pattern` when the nearest
+baseline pattern never reached that level, however close the text is. The JSON
+report gives the reason. `update-baseline` keeps such a line as its own pattern
+and does not fold it into the milder one.
+
+Baselines built before this release fall back to each pattern's representative
+line for its level. Rebuild them to get the per-pattern worst level and the
+current IP-address placeholder.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | Unexpected error (`-v` shows the traceback) |
+| 2 | Bad option or configuration |
+| 3 | Source missing, empty or unreadable |
+| 4–7 | Parsing, redaction, embedding or clustering failed |
+| 8 | Baseline missing, incompatible, or the pattern ID is not in it |
+| 9 | Anomaly scoring failed |
+| 10 | `--fail-on-anomaly` threshold reached |
+| 130 | Interrupted |
+
 ## Documentation
 - [Contributing Guidelines](CONTRIBUTING.md)
 - [API Reference](docs/api.md)

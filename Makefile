@@ -14,7 +14,8 @@ install:
 
 # Run analysis on sample data
 demo:
-	@.venv/bin/semantic-log analyze data/demo_incident.log --intelligence
+	@.venv/bin/semantic-log build-baseline data/demo_baseline.log -o demo.index
+	@.venv/bin/semantic-log analyze data/production_failure.log --baseline demo.index
 
 # Run tests
 test:

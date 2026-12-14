@@ -51,6 +51,8 @@ class LogClusterer:
         vectors: np.ndarray,
         template_to_records: dict[str, list[LogRecord]],
         template_to_counts: dict[str, int],
+        *,
+        with_projection: bool = True,
     ) -> list[Cluster]:
         """Cluster the provided vectors and extract rich metadata.
 
@@ -64,6 +66,10 @@ class LogClusterer:
             Mapping of template string back to the raw log records.
         template_to_counts : dict[str, int]
             Mapping of template string to total occurrence count.
+        with_projection : bool
+            Compute the 2D projection the web UI plots. The terminal has no
+            chart to draw, so the CLI skips it: UMAP is the slowest step of a
+            small run and warns on stderr besides.
 
         Returns
         -------
@@ -84,7 +90,10 @@ class LogClusterer:
         else:
             labels = self._hdbscan_cluster(vectors, n_samples)
 
-        projections = self._project_2d(vectors, n_samples)
+        if with_projection:
+            projections = self._project_2d(vectors, n_samples)
+        else:
+            projections = np.empty((n_samples, 0))
 
         return self._build_clusters(
             labels, unique_templates, vectors, template_to_records, template_to_counts, projections
@@ -281,6 +290,7 @@ class LogClusterer:
             proj_list = [
                 [float(row[0]), float(row[1])]
                 for row in cluster_projections[:50]
+                if len(row) >= 2
             ]
 
             clusters.append(
