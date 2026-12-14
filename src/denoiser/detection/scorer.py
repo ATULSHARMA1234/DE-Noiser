@@ -8,7 +8,8 @@ import numpy as np
 
 from denoiser.baselines.manager import BaselineManager
 from denoiser.config import AnomalyLabel, settings
-from denoiser.detection.models import AnomalyResult
+from denoiser.detection.log_level import baseline_level, is_new_failure, level_rank
+from denoiser.detection.models import AnomalyResult, severity_rank
 from denoiser.logging import get_logger
 
 logger = get_logger(__name__)
@@ -57,6 +58,7 @@ class AnomalyScorer:
             return []
 
         logger.debug("Scoring batch against baseline", extra={"count": len(templates)})
+        self.baseline.check_compatible()
 
         # Search the baseline (k=1 nearest neighbor)
         # Returns list of lists of dicts: [ [ {"_distance": 0.1, "cluster_id": 5, ...} ] ]
@@ -78,12 +80,34 @@ class AnomalyScorer:
                 continue
 
             nearest = res_list[0]
-            # LanceDB distance depends on the metric used during table creation (default L2).
-            # For cosine, LanceDB returns 1 - cosine_similarity.
-            # We assume distance is already normalized 0.0 -> 1.0 or greater.
+            # Cosine distance (see BaselineManager.search), the unit the
+            # thresholds are written in.
             distance = float(nearest.get("_distance", 1.0))
 
             label = self._classify(distance)
+            reason: str | None = None
+
+            # Distance measures topic, not outcome: an ERROR next to a
+            # baseline of DEBUG lines about the same component is a failure the
+            # baseline never saw. It is at least a new pattern.
+            if severity_rank(label) < severity_rank(AnomalyLabel.NEW_PATTERN) and is_new_failure(
+                level_rank(template), baseline_level(nearest)
+            ):
+                label = AnomalyLabel.NEW_PATTERN
+                reason = "error level not seen in nearest baseline pattern"
+
+            # An acknowledged cluster is one the team has looked at and called
+            # safe. A template that sits near it is that same known event, so
+            # it is not a new pattern. Something past the high-risk threshold,
+            # or a new failure level, is not that event and is left alone.
+            acknowledged = False
+            if (
+                nearest.get("is_acknowledged")
+                and reason is None
+                and label not in (AnomalyLabel.KNOWN, AnomalyLabel.HIGH_RISK_ANOMALY)
+            ):
+                label = AnomalyLabel.KNOWN
+                acknowledged = True
 
             results.append(
                 AnomalyResult(
@@ -92,6 +116,9 @@ class AnomalyScorer:
                     label=label,
                     nearest_cluster_id=nearest.get("cluster_id"),
                     nearest_template=nearest.get("representative_template"),
+                    nearest_label=nearest.get("label"),
+                    acknowledged=acknowledged,
+                    reason=reason,
                 )
             )
 

@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 from rich.console import Console
 from rich.logging import RichHandler
 
-from denoiser.api.middleware import request_id_ctx
+from denoiser.context import request_id_ctx
 
 if TYPE_CHECKING:
     from denoiser.config import LogLevel

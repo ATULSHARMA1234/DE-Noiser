@@ -4,18 +4,52 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
 
+from denoiser import runtime
 from denoiser.api.auth import User, require_role
+from denoiser.api.scope import TenantScope, tenant_scope
+from denoiser.logging import get_logger
 from denoiser.query.models import QueryCreateSchema, QueryRequestSchema, SavedQuerySchema
-from denoiser.query.parser import compile_to_sql, evaluate_in_memory, parse_plain_text_log, parse_query
-from denoiser.storage.clickhouse_store import ClickHouseStore
-from denoiser.storage.db import SavedQuery, get_db
+from denoiser.query.parser import (
+    QueryError,
+    evaluate_in_memory,
+    parse_plain_text_log,
+    parse_query,
+)
+from denoiser.storage.db import SavedQuery
+
+logger = get_logger(__name__)
 
 router = APIRouter(prefix="/query", tags=["query"])
-clickhouse_store = ClickHouseStore()
 
+#: Importing this router used to construct a `ClickHouseStore` at module scope,
+#: which connected and issued both `CREATE TABLE` statements as a side effect of
+#: the import — the exact thing `denoiser.runtime` exists to stop. The handle is
+#: now resolved per request, through the one seam.
 DATA_DIR = Path("data")
+
+
+def file_fallback_allowed() -> bool:
+    """Whether Explore may answer from `data/*.log` when ClickHouse cannot.
+
+    A development aid. The files are a shared directory, not a tenant's data,
+    and in production a ClickHouse outage answered by scanning them looked like
+    a working search over the wrong logs. ALLOW_FILE_QUERY_FALLBACK overrides
+    in either direction, as ALLOW_SIMULATED_CONNECTORS does for connectors.
+    """
+    import os
+
+    from denoiser.settings import get_settings, is_testing
+
+    explicit = os.getenv("ALLOW_FILE_QUERY_FALLBACK")
+    if explicit is not None:
+        return explicit.lower() in ("1", "true", "yes")
+    return is_testing() or not get_settings().is_production
+
+
+def _require_file_fallback() -> None:
+    if not file_fallback_allowed():
+        raise HTTPException(status_code=503, detail="The log store is unavailable; try again shortly.")
 
 def _get_all_memory_logs(from_ts: int | None = None, to_ts: int | None = None, file_name: str | None = None, tenant_id: int | None = None) -> list[dict]:
     """Helper to read and parse all .log files in DATA_DIR for in-memory fallbacks.
@@ -27,9 +61,9 @@ def _get_all_memory_logs(from_ts: int | None = None, to_ts: int | None = None, f
         return logs
 
     if file_name:
-        # Only scan the requested file
-        target = DATA_DIR / file_name
-        log_files = [target] if target.exists() else []
+        # A bare name inside DATA_DIR: "../" in the parameter used to walk out.
+        target = DATA_DIR / Path(file_name).name
+        log_files = [target] if target.suffix == ".log" and target.is_file() else []
     else:
         log_files = list(DATA_DIR.glob("*.log"))
 
@@ -81,7 +115,9 @@ def _get_all_memory_logs(from_ts: int | None = None, to_ts: int | None = None, f
 def list_log_files(current_user: User = Depends(require_role(["VIEWER", "ANALYST", "ADMIN"]))):
     """List all .log files available in the data directory."""
     files = []
-    if DATA_DIR.exists():
+    # Nothing to choose from where the file fallback is off; listing a shared
+    # directory's names to every tenant was a leak in its own right.
+    if file_fallback_allowed() and DATA_DIR.exists():
         for f in sorted(DATA_DIR.glob("*.log")):
             files.append({
                 "name": f.name,
@@ -96,20 +132,25 @@ def execute_query(payload: QueryRequestSchema, current_user: User = Depends(requ
     """
     Execute a log query. Uses ClickHouse if available, else falls back to in-memory scanning of data/*.log
     """
-    ast = parse_query(payload.query)
+    try:
+        ast = parse_query(payload.query)
+    except QueryError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
+    clickhouse_store = runtime.clickhouse_store()
     if clickhouse_store.client:
         try:
-            params = {'tenant_id': str(current_user.tenant_id)}
-            sql_where = compile_to_sql(ast, params)
-            sql_where = f"tenant_id = {{tenant_id:String}} AND ({sql_where})"
-
-            if payload.from_ts is not None:
-                sql_where += " AND timestamp >= toDateTime64({from_ts:Float64}, 3, 'UTC')"
-                params['from_ts'] = payload.from_ts / 1000.0
-            if payload.to_ts is not None:
-                sql_where += " AND timestamp <= toDateTime64({to_ts:Float64}, 3, 'UTC')"
-                params['to_ts'] = payload.to_ts / 1000.0
+            # The tenant predicate and the time bounds come from the store. They
+            # were typed out again here, which is how this route and
+            # `ClickHouseStore.query_logs` came to hold two copies of the same
+            # clause — and how the in-memory fallback below ended up with a
+            # third, conditional, one.
+            sql_where, params = clickhouse_store.scope(
+                current_user.tenant_id,
+                query_string=payload.query,
+                from_ts=payload.from_ts,
+                to_ts=payload.to_ts,
+            )
 
             if payload.group_by == 'pattern':
                 query = f"""
@@ -146,10 +187,9 @@ def execute_query(payload: QueryRequestSchema, current_user: User = Depends(requ
 
             return {"status": "success", "engine": "clickhouse", "logs": logs}
         except Exception:
-            # Fallback to in-memory
-            pass
+            logger.exception("Explore query failed in ClickHouse")
 
-    # In-memory fallback
+    _require_file_fallback()
     all_logs = _get_all_memory_logs(payload.from_ts, payload.to_ts, payload.file_name, current_user.tenant_id)
     matched_logs = [log for log in all_logs if evaluate_in_memory(ast, log)]
     
@@ -175,14 +215,15 @@ def get_facets(from_ts: int | None = None, to_ts: int | None = None, file_name: 
     """
     Get facet counts for source and level.
     """
+    clickhouse_store = runtime.clickhouse_store()
     if clickhouse_store.client:
         try:
             facets = clickhouse_store.get_facets(tenant_id=current_user.tenant_id, from_ts=from_ts, to_ts=to_ts)
             return {"status": "success", "facets": facets}
         except Exception:
-            pass
-            
-    # In-memory fallback
+            logger.exception("Explore facets failed in ClickHouse")
+
+    _require_file_fallback()
     all_logs = _get_all_memory_logs(from_ts, to_ts, file_name, current_user.tenant_id)
     source_counts = {}
     level_counts = {}
@@ -204,6 +245,15 @@ def get_histogram(payload: QueryRequestSchema, current_user: User = Depends(requ
     """
     Get log counts bucketed by time.
     """
+    # Parsed up front, as /query does. It used to be parsed only on the file
+    # fallback, so a malformed query raised inside the ClickHouse branch, was
+    # taken for an outage, and answered 503 instead of saying what was wrong.
+    try:
+        ast = parse_query(payload.query)
+    except QueryError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    clickhouse_store = runtime.clickhouse_store()
     if clickhouse_store.client:
         try:
             buckets = clickhouse_store.get_histogram(
@@ -214,10 +264,9 @@ def get_histogram(payload: QueryRequestSchema, current_user: User = Depends(requ
             )
             return {"status": "success", "buckets": buckets}
         except Exception:
-            pass
+            logger.exception("Explore histogram failed in ClickHouse")
 
-    # In-memory fallback
-    ast = parse_query(payload.query)
+    _require_file_fallback()
     all_logs = _get_all_memory_logs(payload.from_ts, payload.to_ts, payload.file_name, current_user.tenant_id)
     matched_logs = [log for log in all_logs if evaluate_in_memory(ast, log)]
     
@@ -252,30 +301,40 @@ def get_histogram(payload: QueryRequestSchema, current_user: User = Depends(requ
     return {"status": "success", "buckets": sorted_buckets}
 
 @router.get("/saved", response_model=list[SavedQuerySchema])
-def list_saved_queries(db: Session = Depends(get_db), current_user: User = Depends(require_role(["VIEWER", "ANALYST", "ADMIN"]))):
-    queries = db.query(SavedQuery).order_by(SavedQuery.created_at.desc()).all()
-    return queries
+def list_saved_queries(
+    scope: TenantScope = Depends(tenant_scope),
+    _: User = Depends(require_role(["VIEWER", "ANALYST", "ADMIN"])),
+):
+    return scope.query(SavedQuery).order_by(SavedQuery.created_at.desc()).all()
 
 
 @router.post("/saved", response_model=SavedQuerySchema)
-def create_saved_query(payload: QueryCreateSchema, db: Session = Depends(get_db), current_user: User = Depends(require_role(["ANALYST", "ADMIN"]))):
+def create_saved_query(
+    payload: QueryCreateSchema,
+    scope: TenantScope = Depends(tenant_scope),
+    current_user: User = Depends(require_role(["ANALYST", "ADMIN"])),
+):
     sq = SavedQuery(
         name=payload.name,
         query_text=payload.query_text,
-        user_id=current_user.id
+        user_id=current_user.id,
     )
-    db.add(sq)
-    db.commit()
-    db.refresh(sq)
+    scope.add(sq)
+    scope.db.commit()
+    scope.db.refresh(sq)
     return sq
 
 
 @router.delete("/saved/{query_id}")
-def delete_saved_query(query_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_role(["ANALYST", "ADMIN"]))):
-    sq = db.query(SavedQuery).filter(SavedQuery.id == query_id).first()
+def delete_saved_query(
+    query_id: int,
+    scope: TenantScope = Depends(tenant_scope),
+    _: User = Depends(require_role(["ANALYST", "ADMIN"])),
+):
+    sq = scope.query(SavedQuery).filter(SavedQuery.id == query_id).first()
     if not sq:
         raise HTTPException(status_code=404, detail="Saved query not found")
-    db.delete(sq)
-    db.commit()
+    scope.db.delete(sq)
+    scope.db.commit()
     return {"status": "deleted"}
 

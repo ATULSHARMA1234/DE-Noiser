@@ -24,11 +24,54 @@ Distinguish clearly between "new patterns", "anomalous behavior", and "acknowled
 Focus on precision, identifying specific affected components, and potential cascading impacts.
 """
 
+def _normalise_payload(payload: Any) -> dict[str, Any]:
+    """Coerce the model's JSON into the shapes the rest of the pipeline expects.
+
+    The prompt asks for the failed "component(s)", so a model is within its
+    rights to answer with a list — and several do. That list reached
+    ``Incident.title``/``Incident.domain``, which are ``String`` columns, and
+    psycopg rendered it as a Postgres array literal: the incident list showed
+    a title of ``{"Memory Subsystem","Disk I/O Subsystem"}``. Every other
+    reader of ``failure_domain`` (Slack, email, the alert router, the run
+    detail view) formats it into a message and had the same problem.
+
+    Normalising here rather than at each of those call sites means one rule,
+    applied before the value is ever stored.
+
+    Raises ``ValueError`` when the model did not return an object at all. That
+    is deliberately noisy: returning ``{}`` instead is falsy, and the pipeline
+    reads it as "no intelligence was produced" (`analysis.pipeline`), so the run
+    would finish reporting success, create no incident and raise no alert —
+    indistinguishable from a run where nothing was wrong. Raising puts it
+    through the caller's retry loop and, if the model keeps misbehaving, into
+    the heuristic fallback, which is the honest answer.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError(
+            f"Expected a JSON object from the model, got {type(payload).__name__}"
+        )
+
+    domain = payload.get("failure_domain")
+    if isinstance(domain, (list, tuple, set)):
+        payload["failure_domain"] = ", ".join(str(d) for d in domain if d) or "System"
+    elif domain is not None and not isinstance(domain, str):
+        payload["failure_domain"] = str(domain)
+
+    return payload
+
+
 class IncidentIntelligence:
     """Generates human-readable incident summaries with built-in reliability fallbacks."""
 
-    def __init__(self) -> None:
-        self.enabled = settings.llm_enabled
+    def __init__(self, enabled: bool | None = None) -> None:
+        """``enabled`` overrides the deployment default for this instance only.
+
+        A run that asks for intelligence used to turn it on by assigning
+        `settings.llm_enabled = True` — a process-wide singleton, mutated
+        per-request and never restored, so one analysis silently enabled the LLM
+        for every subsequent run in that worker.
+        """
+        self.enabled = settings.llm_enabled if enabled is None else enabled
         self.model = settings.llm_model
         self.client = None
 
@@ -39,8 +82,15 @@ class IncidentIntelligence:
             else:
                 try:
                     self.client = OpenAI(
-                        api_key=settings.llm_api_key or "dummy-key",
+                        # The client insists on a key; a local OpenAI-compatible
+                        # server (Ollama, vLLM) ignores it. This is not a secret.
+                        api_key=settings.llm_api_key or "unused-local-endpoint",
                         base_url=settings.llm_base_url,
+                        # The SDK default is a 10-minute timeout with its own
+                        # retries on top of the three below; a hung endpoint
+                        # held a terminal run for half an hour.
+                        timeout=60.0,
+                        max_retries=0,
                     )
                 except Exception as e:
                     logger.error(f"Failed to initialize OpenAI client: {e}")
@@ -67,7 +117,12 @@ class IncidentIntelligence:
                 "is_acknowledged": getattr(c, 'is_acknowledged', False),
             }
             if anomalies:
-                res = anomalies.get(c.representative_template)
+                # The cluster's worst template, as the report shows it; the
+                # representative alone can be "known" in a cluster holding a
+                # brand-new line.
+                from denoiser.reporting.formatters import cluster_anomaly
+
+                res = cluster_anomaly(c, anomalies)
                 if res:
                     entry["anomaly_label"] = res.label.value
             context.append(entry)
@@ -97,7 +152,9 @@ class IncidentIntelligence:
                     temperature=0.2,
                     response_format={"type": "json_object"},
                 )
-                return json.loads(response.choices[0].message.content)
+                payload = _normalise_payload(json.loads(response.choices[0].message.content))
+                payload["narrator"] = "llm"
+                return payload
             except Exception as e:
                 logger.warning(f"LLM API attempt {attempt + 1} failed: {e}")
                 if attempt < max_retries - 1:
@@ -118,7 +175,10 @@ class IncidentIntelligence:
                 "Verify API keys for AI-driven root cause analysis.",
                 "Check for recent infrastructure changes."
             ],
-            "cluster_summaries": ["Pattern detected (Local Heuristic)" for _ in clusters]
+            "cluster_summaries": ["Pattern detected (Local Heuristic)" for _ in clusters],
+            # Read by the UI to say this was not written by a model. Without it
+            # the template text above was presented as the AI's diagnosis.
+            "narrator": "heuristic",
         }
 
     def narrate_causal_links(

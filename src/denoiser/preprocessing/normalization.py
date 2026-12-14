@@ -39,6 +39,12 @@ _NORMALIZATION_RULES = {
 }
 
 
+# Redaction placeholders that carry digits. Without this, ID_NUMBER turns
+# "<IPV4>" into "<IPV<ID_NUMBER>>". They map onto the normalizer's own IP token,
+# so a template is the same whether or not redaction ran.
+_REDACTED_IP = r"<IPV[46]>"
+
+
 class Normalizer:
     """Normalizes log text using Polars."""
 
@@ -62,7 +68,7 @@ class Normalizer:
             return []
 
         df = pl.DataFrame({"text": texts})
-        expr = pl.col("text")
+        expr = pl.col("text").str.replace_all(_REDACTED_IP, "<IP_ADDRESS>")
 
         # Chain replace_all operations for each pattern
         for label, pattern in _NORMALIZATION_RULES.items():
